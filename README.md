@@ -1,5 +1,7 @@
 # CodeCXR
 
+**[Noncommercial use only](LICENSE)** · Applies to the code, documentation, and model weights.
+
 **An interpretable chest X-ray classifier built with explicit anatomical image features and nonnegative linear scoring.**
 
 [Essay (English)](https://xxlya.github.io/essays/chest-xray-as-code/en.html) · [Essay (Chinese)](https://xxlya.github.io/essays/chest-xray-as-code/)
@@ -162,4 +164,7 @@ Each image feature in `codecxr/features.py` corresponds to established thoracic 
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+The [CodeCXR Noncommercial License 1.0](LICENSE) permits noncommercial use,
+modification, and redistribution of the code, documentation, and included
+checkpoints. Commercial use requires a separate written license from the
+copyright holder. Third-party datasets and dependencies retain their own terms.
