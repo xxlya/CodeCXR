@@ -11,7 +11,7 @@ GLOBAL_FEATURES = (
     "basal_density",
     "asymmetry",
     "heart_border_loss",
-    "diaphragm_border_loss",
+    "basal_rim_density",
     "mid_vs_apex_excess",
     "bilateral_vs_apex_excess",
     "airspace_homogenization",
@@ -162,6 +162,9 @@ def heart_border_loss(x_cal, heart, lungs):
 def extract_features(image, bits, core_only=False, with_multidisease=False):
     """Extract global (10-D) and optional 16x16 local (7-D) features from a 512x512 X-ray.
 
+    An all-NaN global vector signals failed extraction. Individual missing
+    measurements on otherwise usable images may still be imputed.
+
     Parameters
     ----------
     image : np.ndarray
@@ -215,7 +218,7 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
     rf = masked_blur(x, m, sigma_x=1.0, sigma_y=3.2)
 
     boxes = [cv2.boundingRect(mask.astype(np.uint8)) for mask in lungs]
-    peri, base, dome, upper = [], [], [], []
+    peri, base, rim_density, upper = [], [], [], []
     for j, (mask, (x0, y0, w, h)) in enumerate(zip(lungs, boxes)):
         mid = y0 + int(0.25 * h)
         stop = y0 + int(0.75 * h)
@@ -228,11 +231,13 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
         peri.append(float(np.percentile(vals, 75)))
         base.append(float(np.percentile(lower, 75)))
 
+        # Lung-side brightness only: the 10x1 erosion looks up to nine rows down.
+        # No subdiaphragmatic pixels are sampled, so this cannot measure contrast.
         inner = mask[lo : y0 + h, x0 : x0 + w] & ~cv2.erode(
             mask.astype(np.uint8), np.ones((10, 1), np.uint8), anchor=(0, 0)
         )[lo : y0 + h, x0 : x0 + w].astype(bool)
         if inner.any():
-            dome.append(float(np.percentile(rf[lo : y0 + h, x0 : x0 + w][inner], 70)))
+            rim_density.append(float(np.percentile(rf[lo : y0 + h, x0 : x0 + w][inner], 70)))
 
         y_up = y0 + max(8, int(round(0.38 * h)))
         up_m = mask[y0:y_up, x0 : x0 + w]
@@ -260,7 +265,7 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
             max(base),
             asym,
             hb_loss,
-            max(dome, default=np.nan),
+            max(rim_density, default=np.nan),
             max(peri[0] - upper[0], peri[1] - upper[1]),
             0.5 * (peri[0] + peri[1]) - 0.5 * (upper[0] + upper[1]),
             -float(np.percentile(patchy_map[lung], 90)),

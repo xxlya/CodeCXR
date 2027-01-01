@@ -18,7 +18,7 @@ SHORT_NAMES = [
     "basal",
     "asymmetry",
     "heart_border",
-    "diaphragm",
+    "basal_rim",
     "mid_vs_apex",
     "bilateral_vs_apex",
     "homogeneity",

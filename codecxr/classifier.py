@@ -18,6 +18,10 @@ CANDIDATE_FEATURE_SETS = {
 }
 
 
+class FeatureExtractionError(ValueError):
+    """No usable anatomical measurements are available for this image."""
+
+
 def fit_linear_head(X, y, names, nonnegative=True, l2=5.0):
     """Fit a standardized L2-regularized logistic head with optional nonnegativity constraints."""
     if tuple(names) != LOCAL_FEATURES:
@@ -64,8 +68,10 @@ def fit_linear_head(X, y, names, nonnegative=True, l2=5.0):
 
 
 def feature_terms(fit, X):
-    """Compute per-feature logit contributions for standardized input matrix X."""
-    values = np.where(np.isfinite(X), X, fit["median"])
+    """Impute individual gaps only. A failed row must never become a median case."""
+    finite = np.isfinite(X)
+    fill = np.where(finite.any(axis=-1, keepdims=True), fit["median"], np.nan)
+    values = np.where(finite, X, fill)
     return ((values - fit["center"]) / fit["scale"]) * fit["weights"]
 
 
@@ -103,18 +109,20 @@ def assemble_features(model, data):
         raise ValueError("Feature schema mismatch")
     if names == CANDIDATE_FEATURE_SETS["Local13"]:
         summary, _ = score_local_grid(model["local"], p, valid)
+        # Local summaries cannot rescue a failed global extraction.
+        summary[~np.isfinite(g).any(axis=1)] = np.nan
         return np.column_stack((g, summary))
     return g[:, : len(names)]
 
 
 def predict(model, data):
-    """Compute raw logit scores for a batch of feature tuples (g, p, valid)."""
+    """Return one logit per input, with NaN for failed extractions."""
     X = assemble_features(model, data)
     return feature_terms(model["head"], X).sum(axis=1) + model["head"]["bias"]
 
 
 def predict_proba(model, data):
-    """Compute sigmoid probability scores for a batch of feature tuples."""
+    """Return sigmoid scores, preserving NaN for failed extractions."""
     return expit(predict(model, data))
 
 
@@ -122,7 +130,11 @@ def explain(model, data):
     """Return the exact additive logit breakdown for the first sample in data."""
     X = assemble_features(model, data)
     head = model["head"]
-    contrib = feature_terms(head, X)[0]
+    if not np.isfinite(X[0]).any():
+        raise FeatureExtractionError(
+            "No valid anatomical features. Check the input image, lung masks and contrast."
+        )
+    contrib = feature_terms(head, X[:1])[0]
     logit = float(head["bias"] + contrib.sum())
     out = {
         "bias": float(head["bias"]),
@@ -184,7 +196,12 @@ def fit_candidates(data, y, box_grids, seed=137):
 def load_classifier(path=None):
     """Load a saved CodeCXR JSON classifier."""
     target = Path(path) if path else DEFAULT_CLASSIFIER_PATH
-    return json.loads(target.read_text())
+    model = json.loads(target.read_text())
+    # Only the label changed. Old checkpoints use the identical sixth column.
+    names = model["head"]["names"]
+    if len(names) > 5 and names[5] == "diaphragm_border_loss":
+        names[5] = "basal_rim_density"
+    return model
 
 
 def save_classifier(model, path):

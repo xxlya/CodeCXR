@@ -41,7 +41,7 @@ class CodeCXRPredictor:
         return segment_images(arr, self.outline_net, device=self.device)
 
     def predict_one(self, image):
-        """Run full inference on one chest X-ray and return its score and feature breakdown."""
+        """Return a score and breakdown, or raise FeatureExtractionError on extraction failure."""
         img = prepare_image(image)
         bits = self.segment(img[None])[0]
         g, p, valid = extract_features(img, bits, core_only=self.core_only)
@@ -51,7 +51,7 @@ class CodeCXRPredictor:
         return result
 
     def predict_batch(self, images):
-        """Run inference on an iterable or array of images and return raw logits."""
+        """Return logits in input order. NaN marks an image that could not be scored."""
         imgs = np.stack([prepare_image(im) for im in images], axis=0)
         masks = self.segment(imgs)
         rows = [extract_features(im, m, core_only=self.core_only) for im, m in zip(imgs, masks)]

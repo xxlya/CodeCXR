@@ -65,7 +65,9 @@ def main():
     if "codecxr" in args.models:
         with np.load(args.features_npz) as d:
             data = (d["g"], d["p"], d["v"])
-        val_data = tuple(a[vi] for a in data)
+        # Use one common validation cohort for every feature-set candidate.
+        val_ok = np.isfinite(data[0][vi]).any(axis=1)
+        val_data = tuple(a[vi[val_ok]] for a in data)
         test_data = tuple(a[ei] for a in data)
         box16 = np.stack([box_grid_16(r["boxes"]) for r in train_rows])
 
@@ -74,19 +76,23 @@ def main():
             tr_data = tuple(a[ti[sel]] for a in data)
             candidates = fit_candidates(tr_data, y_tr[sel], box16[sel], seed=seed)
             val_aucs = {
-                name: view_stratified_auc(y_val, ap_val, predict(m, val_data))
+                name: view_stratified_auc(y_val[val_ok], ap_val[val_ok], predict(m, val_data))
                 for name, m in candidates.items()
             }
             winner = select_best_candidate(val_aucs)
             best_model = candidates[winner]
             test_scores = predict(best_model, test_data)
-            test_auc = view_stratified_auc(y_test, ap_test, test_scores)
+            test_ok = np.isfinite(test_data[0]).any(axis=1)
+            test_auc = view_stratified_auc(y_test[test_ok], ap_test[test_ok], test_scores[test_ok])
 
             key = run_key(seed, frac)
             save_classifier(best_model, out_dir / f"codecxr_{key}.json")
             np.savez_compressed(out_dir / f"codecxr_{key}.npz", test=test_scores)
             rec = {
                 "method": "codecxr",
+                "val_rejected": int((~val_ok).sum()),
+                "test_rejected": int((~test_ok).sum()),
+                "test_total": len(ei),
                 "seed": seed,
                 "frac": frac,
                 "winner": winner,
@@ -133,6 +139,9 @@ def main():
             np.savez_compressed(out_dir / f"{cnn_name}_{key}.npz", test=test_scores)
             rec = {
                 "method": cnn_name,
+                "val_rejected": 0,
+                "test_rejected": 0,
+                "test_total": len(ei),
                 "seed": seed,
                 "frac": frac,
                 "winner": winner,

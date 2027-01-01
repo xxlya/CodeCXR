@@ -107,6 +107,8 @@ def run_marker_experiment(cohort_csv, rsna_images_path, seg_net, pool, out_dir, 
 
     gt = measure_global(test_clean, seg_net, pool, device)
     gm = measure_global(test_marked, seg_net, pool, device)
+    # Compare both models on the same images in every marker condition.
+    paired = np.isfinite(gt).any(axis=1) & np.isfinite(gm).any(axis=1)
     u = np.random.default_rng(0).random(len(ye))
     conditions = {
         "same": u < np.where(ye, 0.9, 0.1),
@@ -137,7 +139,9 @@ def run_marker_experiment(cohort_csv, rsna_images_path, seg_net, pool, out_dir, 
                             "train": train_cond,
                             "test": cond_name,
                             "model": model_name,
-                            "auc": view_stratified_auc(ye, ap, np.where(has_mark, s1, s0)),
+                            "n_total": len(ye),
+                            "n_paired": int(paired.sum()),
+                            "auc": view_stratified_auc(ye[paired], ap[paired], np.where(has_mark, s1, s0)[paired]),
                         }
                     )
     return results
@@ -159,12 +163,16 @@ def run_background_inversion(images, seg_net, model, device):
     a, b, c = [np.concatenate(v) for v in (s_orig, s_fixed, s_reseg)]
 
     def summarize(u, v):
+        paired = np.isfinite(u) & np.isfinite(v)
+        total = len(u)
+        u, v = u[paired], v[paired]
         sig_u = 1.0 / (1.0 + np.exp(-u))
         sig_v = 1.0 / (1.0 + np.exp(-v))
         dp = np.abs(sig_u - sig_v)
         return {
+            "n_total": total,
             "n": len(u),
-            "max_abs_logit": float(np.abs(u - v).max()),
+            "max_abs_logit": float(np.abs(u - v).max()) if len(u) else None,
             "prob_over_005": int((dp > 0.05).sum()),
         }
 
@@ -198,18 +206,23 @@ def run_width_experiment(kermany_images_path, manifest_path, seg_net, pool, clea
             zc[r][te] = run_image_cnn(net, cropped[r][te], device)
             zr[r][te] = score_linear(head, feats[r][te])
 
+    keep = np.isfinite(zr[1.0])
+    normals = ~y & np.logical_and.reduce([np.isfinite(zr[r]) for r in ratios])
     out = {
+        "n_total": len(y),
+        "n_paired": int(keep.sum()),
+        "n_normals_all_crops": int(normals.sum()),
         "cv_auc": {
-            "cnn": exact_auc(y, zc[1.0]),
-            "codecxr": exact_auc(y, zr[1.0]),
-            "width_only": exact_auc(y, -widths),
+            "cnn": exact_auc(y[keep], zc[1.0][keep]),
+            "codecxr": exact_auc(y[keep], zr[1.0][keep]),
+            "width_only": exact_auc(y[keep], -widths[keep]),
         },
         "cv_width_matched": {
-            "cnn": width_matched_concordance(zc[1.0], y, widths)[0],
-            "codecxr": width_matched_concordance(zr[1.0], y, widths)[0],
+            "cnn": width_matched_concordance(zc[1.0][keep], y[keep], widths[keep])[0],
+            "codecxr": width_matched_concordance(zr[1.0][keep], y[keep], widths[keep])[0],
         },
         "flagged_normals": {
-            m: {str(r): float(np.mean(z[r][~y] > 0.0)) for r in ratios}
+            m: {str(r): float(np.mean(z[r][normals] > 0.0)) if normals.any() else None for r in ratios}
             for m, z in (("cnn", zc), ("codecxr", zr))
         },
     }

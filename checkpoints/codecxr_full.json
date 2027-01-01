@@ -6,7 +6,7 @@
       "basal_density",
       "asymmetry",
       "heart_border_loss",
-      "diaphragm_border_loss",
+      "basal_rim_density",
       "mid_vs_apex_excess",
       "bilateral_vs_apex_excess",
       "airspace_homogenization",

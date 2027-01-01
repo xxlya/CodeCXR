@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from codecxr import CodeCXRPredictor
+from codecxr import CodeCXRPredictor, FeatureExtractionError
 
 
 def main():
@@ -22,7 +22,14 @@ def main():
     args = parser.parse_args()
 
     predictor = CodeCXRPredictor(device=args.device)
-    result = predictor.predict_one(args.image)
+    try:
+        result = predictor.predict_one(args.image)
+    except FeatureExtractionError as exc:
+        if args.json:
+            print(json.dumps({"error": "feature_extraction_failed", "message": str(exc)}))
+        else:
+            print(f"No prediction: {exc}", file=sys.stderr)
+        return 2
     result.pop("bitmask", None)
 
     if args.json:
@@ -39,4 +46,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,6 +1,10 @@
 """Unit tests for CodeCXR feature extraction, invariance, linear scoring, and pipeline."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -8,17 +12,19 @@ import torch
 from codecxr import (
     CodeCXRPredictor,
     FastOutline,
+    FeatureExtractionError,
     GLOBAL_FEATURES,
     LOCAL_FEATURES,
+    SUMMARY_FEATURES,
     LiteSegUNet,
     explain,
     extract_features,
     fit_linear_head,
     predict,
 )
-from codecxr.classifier import assemble_features, load_classifier
+from codecxr.classifier import assemble_features, load_classifier, predict_proba
 from codecxr.data import exact_auc, invert_exterior, nested_patient_subsets, select_best_candidate
-from codecxr.features import MULTIDISEASE_FEATURES, validate_feature_names
+from codecxr.features import MULTIDISEASE_FEATURES, masked_blur, validate_feature_names
 
 
 class CodeCXRTests(unittest.TestCase):
@@ -61,7 +67,7 @@ class CodeCXRTests(unittest.TestCase):
         self.assertGreaterEqual(min(head["weights"]), 0.0)
 
         model = {"head": head, "local": None}
-        g[0, :] = np.nan
+        g[0, 0] = np.nan
         for row in (g[:1], g[1:2]):
             data = (row, None, None)
             exp_dict = explain(model, data)
@@ -76,6 +82,82 @@ class CodeCXRTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assemble_features(model, (g, None, None))
 
+    def test_basal_rim_is_in_lung_brightness(self):
+        _, mask = self._synthetic_chest()
+        # Use constant air/heart references and a brighter band on the lung side.
+        pixels = np.full(mask.shape, 30, np.uint8)
+        pixels[mask == 1] = 210
+
+        def measure():
+            img = pixels.repeat(2, axis=0).repeat(2, axis=1)
+            return extract_features(img, mask, core_only=True)[0]
+
+        rim = GLOBAL_FEATURES.index("basal_rim_density")
+        base = GLOBAL_FEATURES.index("basal_density")
+        before = measure()
+        pixels[197:206, 32:113] = 165
+        bright = measure()
+        self.assertGreater(bright[rim], before[rim] + 0.5)
+        # The smoothed strip also affects the wider base. Verify each statistic
+        # against its own known rectangular region, independent of erosion.
+        calibrated = (pixels.astype(np.float32) - 30) / 180
+        rf = masked_blur(calibrated, (mask > 1).astype(np.float32), 1.0, 3.2)
+        self.assertAlmostEqual(bright[rim], np.percentile(rf[197:206, 32:113], 70), places=6)
+        self.assertAlmostEqual(bright[base], np.percentile(rf[144:206, 32:113], 75), places=6)
+        pixels[206:215, 32:113] = 255
+        np.testing.assert_array_equal(measure(), bright)
+
+    def test_failed_rows_abstain_before_scoring(self):
+        model = load_classifier()
+        g = np.array([model["head"]["median"]] * 4)
+        g[0] = np.nan
+        g[2] = np.inf
+        g[3, 4] = np.nan
+        data = (g, None, None)
+        for score in (predict, predict_proba):
+            values = score(model, data)
+            np.testing.assert_array_equal(np.isnan(values), [True, False, True, False])
+            self.assertEqual(values[1], values[3])
+        with self.assertRaises(FeatureExtractionError):
+            explain(model, data)
+        self.assertTrue(explain(model, (g[3:], None, None))["contributions"][4]["imputed"])
+
+    def test_local_summaries_cannot_rescue_failed_extraction(self):
+        def head(names):
+            return dict(
+                names=names, median=[1.0] * len(names), center=[0.0] * len(names),
+                scale=[1.0] * len(names), weights=[1.0] * len(names), bias=0.0,
+            )
+
+        model = {"head": head(GLOBAL_FEATURES + SUMMARY_FEATURES), "local": head(LOCAL_FEATURES)}
+        data = (np.full((1, 10), np.nan), np.ones((1, 16, 16, 7)), np.ones((1, 16, 16), bool))
+        self.assertTrue(np.isnan(predict(model, data)[0]))
+        with self.assertRaises(FeatureExtractionError):
+            explain(model, data)
+
+    def test_batch_keeps_failed_positions_and_single_refuses_blank(self):
+        predictor = CodeCXRPredictor(device="cpu")
+        img, mask = self._synthetic_chest()
+        blank = np.zeros_like(img)
+        with self.assertRaises(FeatureExtractionError):
+            predictor.predict_one(blank)
+        masks = np.stack([mask, np.zeros_like(mask), mask])
+        with patch.object(predictor, "segment", return_value=masks):
+            scores = predictor.predict_batch([img, img, blank])
+        self.assertTrue(np.isfinite(scores[0]))
+        self.assertTrue(np.isnan(scores[1:]).all())
+        with patch.object(predictor, "segment", return_value=masks[1:2]):
+            with self.assertRaises(FeatureExtractionError):
+                predictor.predict_one(img)
+
+    def test_legacy_checkpoint_renames_only_the_rim_column(self):
+        model = load_classifier()
+        self.assertEqual(model["head"]["names"][5], "basal_rim_density")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.json"
+            path.write_text(json.dumps(model).replace("basal_rim_density", "diaphragm_border_loss"))
+            self.assertEqual(load_classifier(path), model)
+
     def test_segmentation_models_and_checkpoint(self):
         fast = FastOutline()
         lite = LiteSegUNet()
@@ -86,8 +168,10 @@ class CodeCXRTests(unittest.TestCase):
             self.assertEqual(tuple(out.shape), (1, 3, 128, 128))
 
         predictor = CodeCXRPredictor(device="cpu")
-        img, _ = self._synthetic_chest()
-        res = predictor.predict_one(img)
+        img, mask = self._synthetic_chest()
+        # Random synthetic pixels do not guarantee a usable learned segmentation.
+        with patch.object(predictor, "segment", return_value=mask[None]):
+            res = predictor.predict_one(img)
         self.assertIn("probability", res)
         self.assertEqual(len(res["contributions"]), len(GLOBAL_FEATURES))
         self.assertAlmostEqual(

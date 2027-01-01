@@ -19,16 +19,31 @@ CodeCXR separates development from inference. During development, a coding LLM i
    - Pixels outside `(heart | left_lung | right_lung)` are masked to zero before any filtering or intensity normalization.
    - Anisotropic normalized convolution (`sigma_x=1.0, sigma_y=3.2`) suppresses horizontal rib edges strictly inside lung parenchyma.
    - Computes 10 global radiological features (plus an optional 16×16 local patch grid and 6 multi-disease anatomical ratios):
-     - **Regional density**: `perihilar_density`, `bilateral_density`, `basal_density`, `diaphragm_border_loss`
+     - **Regional density**: `perihilar_density`, `bilateral_density`, `basal_density`, `basal_rim_density`
      - **Relative zonal contrast**: `mid_vs_apex_excess`, `bilateral_vs_apex_excess`, `basal_vs_apex_excess`
      - **Structure and texture**: `asymmetry`, `heart_border_loss`, `airspace_homogenization`
+   - `basal_density` takes the 75th percentile of smoothed brightness in the lower 35% of each lung. `basal_rim_density` takes the 70th percentile in a narrow strip **inside** the lower lung edge, identified by a downward 10×1 erosion. Both retain the larger of the two sides. The rim statistic does not sample below the lung or measure diaphragm contrast. Older checkpoints call it `diaphragm_border_loss`. The loader renames that column without changing its position or weight.
 3. **Nonnegative linear scoring & exact attribution (`codecxr/classifier.py`)**
    - Features are oriented so higher values correspond to higher suspicion of opacity, and linear weights are constrained to be nonnegative (`L-BFGS-B`).
-   - On full RSNA training data, 6 of the 10 features carry nonzero weight, and every prediction decomposes exactly into `bias + sum(feature_terms)`.
+   - On full RSNA training data, 6 of the 10 features carry nonzero weight, and every successful prediction decomposes exactly into `bias + sum(feature_terms)`.
 
 ---
 
 ## Key Results
+
+**Scoring coverage.** The original benchmarks below used training medians even
+when every measurement was missing. The current predictor abstains in those
+cases. With the released checkpoint and the original cached features,
+4,364 of 4,386 RSNA test images received
+scores (99.50%). The 22 failures included 8 positives and 14 negatives.
+View-stratified AUROC on scored images was 0.7534. All 4,364 individual logits
+were unchanged. The original full-cohort AUROC was 0.7519. These estimates
+use different denominators. Rerunning from image pixels on CPU gave the same
+coverage and a view-stratified AUROC of 0.75346. Individual scores can vary
+when recomputing segmentation on a different device.
+
+The sweep now reports rejection counts alongside
+AUROC and excludes failed extractions from validation and test scoring.
 
 ### Few-Label Performance (RSNA Test Set, View-Stratified AUROC)
 
@@ -80,12 +95,29 @@ python examples/predict_image.py path/to/chest_xray.png
 Python API:
 
 ```python
-from codecxr import CodeCXRPredictor
+from codecxr import CodeCXRPredictor, FeatureExtractionError
 
 predictor = CodeCXRPredictor(device="cpu")
-result = predictor.predict_one("path/to/chest_xray.png")
-print(result["probability"], result["contributions"])
+try:
+    result = predictor.predict_one("path/to/chest_xray.png")
+except FeatureExtractionError as error:
+    print("No prediction", error)
+else:
+    print(result["probability"], result["contributions"])
 ```
+
+If the lung masks are too small, contrast is insufficient, or a required
+region cannot be sampled, extraction returns an all-NaN global vector.
+`predict_one` and `explain` raise `FeatureExtractionError` for these cases.
+The CLI exits with status 2 and reports an error without a score.
+`predict_batch`, `predict`, and `predict_proba` preserve input order and
+return NaN at failed positions. Check `np.isfinite(scores)` before applying
+thresholds. A missing score must never be counted as a negative prediction.
+Individual missing features on otherwise usable images still use their
+training medians and are marked `imputed` in the explanation.
+
+This check detects failed extraction only. A non-radiograph can still yield
+plausible masks and finite measurements. Verify the input modality separately.
 
 ### 2. Verify standalone scoring arithmetic (Python 3 standard library only)
 
@@ -150,13 +182,13 @@ python scripts/benchmark_cpu.py --images data/rsna_images512.npy --threads 8
 
 ## Clinical Guidelines & Literature Basis
 
-Each image feature in `codecxr/features.py` corresponds to established thoracic radiology criteria and literature:
+The features in `codecxr/features.py` are computational proxies inspired by the following references.
 
 | Feature group | Clinical / radiological basis | Key reference |
 |---|---|---|
 | Regional density & airspace homogenization | Consolidation defined as homogeneous increase in parenchymal attenuation obscuring vascular and airway margins | Bankier et al., *Radiology* 2024 ([doi:10.1148/radiol.232558](https://doi.org/10.1148/radiol.232558)); Hansell et al., *Radiology* 2008 |
 | Perihilar, basal & focal opacity criteria | Standardized chest radiograph pneumonia criteria and diagnostic imaging guidelines | Metlay et al., *AJRCCM* 2019 ([doi:10.1164/rccm.201908-1581ST](https://doi.org/10.1164/rccm.201908-1581ST)); ACR 2024 Update ([doi:10.1016/j.jacr.2025.02.014](https://doi.org/10.1016/j.jacr.2025.02.014)); Cherian et al. (WHO), *Bull WHO* 2005; Shih et al., *Radiology: AI* 2019 ([doi:10.1148/ryai.2019180041](https://doi.org/10.1148/ryai.2019180041)) |
-| Heart & diaphragm border loss | Felson's silhouette sign: effacement of cardiac or diaphragmatic borders by adjacent airspace opacity | Felson & Felson, *Radiology* 1950 ([doi:10.1148/55.3.363](https://doi.org/10.1148/55.3.363)) |
+| Heart border loss | Inspired by Felson's silhouette sign. Uses heart–lung intensity differences when available, with an adjacent-lung brightness fallback | Felson & Felson, *Radiology* 1950 ([doi:10.1148/55.3.363](https://doi.org/10.1148/55.3.363)) |
 | Left–right asymmetry | Mirror-registered contralateral comparison to cancel symmetric anatomy and isolate unilateral opacity | Li et al., *Medical Physics* 2000 ([doi:10.1118/1.598856](https://doi.org/10.1118/1.598856)) |
 | Shortcut learning evaluation | Hospital/device markers and acquisition cues in chest radiograph classifiers | Zech et al., *PLOS Medicine* 2018 ([doi:10.1371/journal.pmed.1002683](https://doi.org/10.1371/journal.pmed.1002683)); DeGrave et al., *Nature Machine Intelligence* 2021 ([doi:10.1038/s42256-021-00338-7](https://doi.org/10.1038/s42256-021-00338-7)) |
 
