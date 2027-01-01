@@ -3,6 +3,7 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ from codecxr import (
 )
 from codecxr.classifier import assemble_features, load_classifier, predict_proba
 from codecxr.data import exact_auc, invert_exterior, nested_patient_subsets, select_best_candidate
-from codecxr.features import MULTIDISEASE_FEATURES, masked_blur, validate_feature_names
+from codecxr.features import MULTIDISEASE_FEATURES, heart_border_loss, masked_blur, validate_feature_names
 
 
 class CodeCXRTests(unittest.TestCase):
@@ -58,6 +59,56 @@ class CodeCXRTests(unittest.TestCase):
                 validate_feature_names(GLOBAL_FEATURES + (bad_name,))
         with self.assertRaises(ValueError):
             extract_features(np.zeros((256, 256), np.uint8), np.zeros((256, 256), np.uint8))
+
+    def test_heart_strips_at_image_edges(self):
+        # Only two real pixels per lung. Clipping must not duplicate the outer pixel.
+        heart = np.zeros((256, 256), bool)
+        heart[20:60, 2:-2] = True
+        left = np.zeros_like(heart)
+        left[20:60, :2] = True
+        right = left[:, ::-1]
+        x = heart.astype(np.float32)
+        x[:, 0], x[:, -1] = 0.5, 0.75
+        with patch("codecxr.features.masked_blur", return_value=x):
+            self.assertEqual(heart_border_loss(x, heart, (left, right)), 0.375)
+            # Thin heart rows force the fallback to the neighboring lung pixels.
+            heart[:, 6:] = False
+            self.assertEqual(heart_border_loss(x, heart, (left, right)), 0.5)
+
+    def test_parallel_features_match_serial(self):
+        image, mask = self._synthetic_chest()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for bits in (mask, mask & 6, np.zeros_like(mask)):
+                expected = extract_features(image, bits, with_multidisease=True)
+                actual = extract_features(image, bits, with_multidisease=True, executor=pool)
+                for a, b in zip(expected, actual):
+                    np.testing.assert_array_equal(a, b)
+
+    def test_parallel_predictor_preserves_order_explanations_and_abstentions(self):
+        img, mask = self._synthetic_chest()
+        other, _ = self._synthetic_chest(seed=12)
+        images = np.stack([img, np.zeros_like(img), other])
+        masks = np.stack([mask, mask, mask])
+        with self.assertRaises(ValueError):
+            CodeCXRPredictor(feature_workers=-1)
+        # A single worker also exercises the no-nested-submission path.
+        with CodeCXRPredictor(feature_workers=1) as predictor:
+            with patch.object(predictor, "segment", return_value=masks):
+                actual = predictor.predict_batch(images)
+            with patch.object(predictor, "segment", return_value=mask[None]):
+                single = predictor.predict_batch(images[:1])
+                result = predictor.predict_one(img)
+                with self.assertRaises(FeatureExtractionError):
+                    predictor.predict_one(images[1])
+        with patch.object(predictor, "segment", return_value=masks):
+            expected = predictor.predict_batch(list(images))
+        with patch.object(predictor, "segment", return_value=mask[None]):
+            serial = predictor.predict_one(img)
+        self.assertTrue(np.isnan(actual[1]))
+        self.assertNotEqual(actual[0], actual[2])
+        np.testing.assert_array_equal(actual, expected)
+        self.assertAlmostEqual(single[0], expected[0], places=5)
+        self.assertEqual(result["contributions"], serial["contributions"])
 
     def test_nonnegative_head_and_exact_explanation(self):
         rng = np.random.default_rng(42)

@@ -129,29 +129,36 @@ def heart_border_loss(x_cal, heart, lungs):
         return np.nan
     card_lung = heart | lungs[0] | lungs[1]
     sm = masked_blur(x_cal, card_lung.astype(np.float32), 1.5, 1.5)
-    hys, _ = np.nonzero(heart)
-    hy0, hy1 = int(hys.min()), int(hys.max()) + 1
-    ry0 = hy0 + int(round(0.15 * (hy1 - hy0)))
-    ry1 = hy1 - int(round(0.15 * (hy1 - hy0)))
-    steps_a, steps_b = [], []
-    for y in range(ry0, max(ry0 + 1, ry1)):
-        xs = np.flatnonzero(heart[y])
-        if len(xs) < 6:
-            continue
-        xl, xr = int(xs[0]), int(xs[-1])
-        h_a = sm[y, xl : min(256, xl + 5)][heart[y, xl : min(256, xl + 5)]]
-        l_a = sm[y, max(0, xl - 6) : xl][lungs[0][y, max(0, xl - 6) : xl]]
-        if h_a.size >= 2 and l_a.size >= 2:
-            steps_a.append(float(h_a.mean() - l_a.mean()))
-        h_b = sm[y, max(0, xr - 4) : xr + 1][heart[y, max(0, xr - 4) : xr + 1]]
-        l_b = sm[y, xr + 1 : min(256, xr + 7)][lungs[1][y, xr + 1 : min(256, xr + 7)]]
-        if h_b.size >= 2 and l_b.size >= 2:
-            steps_b.append(float(h_b.mean() - l_b.mean()))
+    occupied = np.flatnonzero(heart.any(axis=1))
+    start, stop = int(occupied[0]), int(occupied[-1]) + 1
+    margin = round(0.15 * (stop - start))
+    rows = np.arange(start + margin, max(start + margin + 1, stop - margin))
+    rows = rows[np.count_nonzero(heart[rows], axis=1) >= 6]
+    width = heart.shape[1]
+    left = heart[rows].argmax(axis=1)
+    right = width - 1 - heart[rows, ::-1].argmax(axis=1)
+
+    def strip_mean(mask, edge, offsets):
+        # Gather the same strips as the row-wise calculation. Exclude clipped
+        # columns before summing so pixels at image edges are never duplicated.
+        cols = edge[:, None] + np.arange(*offsets)
+        inside = (cols >= 0) & (cols < width)
+        cols = cols.clip(0, width - 1)
+        keep = inside & mask[rows[:, None], cols]
+        count = keep.sum(axis=1)
+        total = np.where(keep, sm[rows[:, None], cols], 0.0).sum(axis=1)
+        return total / np.maximum(count, 1).astype(np.float32), count >= 2
+
     losses = []
-    if len(steps_a) >= 5:
-        losses.append(1.0 - float(np.percentile(steps_a, 60)))
-    if len(steps_b) >= 5:
-        losses.append(1.0 - float(np.percentile(steps_b, 60)))
+    for edge, lung, h_offsets, l_offsets in (
+        (left, lungs[0], (0, 5), (-6, 0)),
+        (right, lungs[1], (-4, 1), (1, 7)),
+    ):
+        h, h_valid = strip_mean(heart, edge, h_offsets)
+        l, l_valid = strip_mean(lung, edge, l_offsets)
+        steps = (h - l)[h_valid & l_valid]
+        if steps.size >= 5:
+            losses.append(1.0 - float(np.percentile(steps.astype(float), 60)))
     if not losses:
         near = cv2.dilate(heart.astype(np.uint8), np.ones((11, 11), np.uint8)).astype(bool)
         bvals = sm[near & (lungs[0] | lungs[1])]
@@ -159,7 +166,18 @@ def heart_border_loss(x_cal, heart, lungs):
     return float(max(losses))
 
 
-def extract_features(image, bits, core_only=False, with_multidisease=False):
+def _texture_map(rf, m):
+    rf_narrow = masked_blur(rf, m, 2.2, 2.2)
+    rf_broad = masked_blur(rf, m, 8.0, 8.0)
+    dog = np.maximum(rf_narrow - rf_broad, 0.0)
+    return (
+        dog
+        * np.clip((rf - 0.10) / 0.30, 0.0, 1.0)
+        * np.clip((1.18 - rf) / 0.35, 0.0, 1.0)
+    ).astype(np.float32)
+
+
+def extract_features(image, bits, core_only=False, with_multidisease=False, *, executor=None):
     """Extract global (10-D) and optional 16x16 local (7-D) features from a 512x512 X-ray.
 
     An all-NaN global vector signals failed extraction. Individual missing
@@ -176,6 +194,9 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
         If True, skip computing the 16x16 local patch tensor.
     with_multidisease : bool
         If True, also return the 6 scale-invariant multi-disease features.
+    executor : concurrent.futures.ThreadPoolExecutor, optional
+        Reusable workers for independent measurements within one image.
+        Call from outside the pool. Leave unset when parallelizing across images.
     """
     if (
         image.dtype != np.uint8
@@ -214,9 +235,12 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
     x = np.where(card_lung, np.clip((im - air) / (ref - air), -0.4, 1.5), 0.0).astype(np.float32)
     m = lung.astype(np.float32)
 
+    # The heart strips use calibrated pixels, independently of lung smoothing.
+    heart_job = executor.submit(heart_border_loss, x, heart, lungs) if executor else None
     # Anisotropic smoothing inside lung parenchyma suppresses horizontal rib edges.
     rf = masked_blur(x, m, sigma_x=1.0, sigma_y=3.2)
 
+    texture_job = executor.submit(_texture_map, rf, m) if executor else None
     boxes = [cv2.boundingRect(mask.astype(np.uint8)) for mask in lungs]
     peri, base, rim_density, upper = [], [], [], []
     for j, (mask, (x0, y0, w, h)) in enumerate(zip(lungs, boxes)):
@@ -227,6 +251,9 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
         lo = y0 + int(0.65 * h)
         lower = rf[lo : y0 + h, x0 : x0 + w][mask[lo : y0 + h, x0 : x0 + w]]
         if min(vals.size, lower.size) < 10:
+            if executor is not None:
+                heart_job.result()
+                texture_job.result()
             return (fail_g, fail_l, fail_v, fail_m) if with_multidisease else (fail_g, fail_l, fail_v)
         peri.append(float(np.percentile(vals, 75)))
         base.append(float(np.percentile(lower, 75)))
@@ -247,16 +274,8 @@ def extract_features(image, bits, core_only=False, with_multidisease=False):
             upper.append(float(np.percentile(rf[mask], 75)))
 
     asym, canv_v, canv_m = mirror_registered_asymmetry(rf, lungs, boxes)
-    hb_loss = heart_border_loss(x, heart, lungs)
-
-    rf_narrow = masked_blur(rf, m, 2.2, 2.2)
-    rf_broad = masked_blur(rf, m, 8.0, 8.0)
-    dog = np.maximum(rf_narrow - rf_broad, 0.0)
-    patchy_map = (
-        dog
-        * np.clip((rf - 0.10) / 0.30, 0.0, 1.0)
-        * np.clip((1.18 - rf) / 0.35, 0.0, 1.0)
-    ).astype(np.float32)
+    hb_loss = heart_job.result() if heart_job else heart_border_loss(x, heart, lungs)
+    patchy_map = texture_job.result() if texture_job else _texture_map(rf, m)
 
     g = np.array(
         [

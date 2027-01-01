@@ -90,10 +90,10 @@ def main():
         if half:
             inp = F.avg_pool2d(inp, 2)
         inp = inp.expand(-1, 3, -1, -1).contiguous(memory_format=torch.channels_last)
-        p = net(inp).sigmoid()
+        p = net(inp)
         if half:
             p = F.interpolate(p, scale_factor=2, mode="bilinear", align_corners=False)
-        return float(F.avg_pool2d(p, 3, 1).amax())
+        return float(F.avg_pool2d(p.sigmoid(), 3, 1).amax())
 
     methods = {
         "codecxr": run_codecxr,

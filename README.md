@@ -67,7 +67,7 @@ A white 32×32 square is placed in the top-left corner of 90% of positive and 10
 | No marker | 0.720 | 0.750 |
 | Reversed | 0.155 | 0.750 |
 
-### Single-Core CPU Inference Latency (Intel i9-11900, PyTorch 2.9, FP32)
+### Original single-core timings (Intel i9-11900, PyTorch 2.9, FP32)
 
 | Pipeline | Median Latency / Image |
 |---|---:|
@@ -75,6 +75,55 @@ A white 32×32 square is placed in the top-left corner of 90% of positive and 10
 | CodeCXR (cached features re-scoring) | 0.02 ms |
 | ResNet-18 (256×256) | 39.8 ms |
 | ResNet-18 (512×512) | 143.0 ms |
+
+### Multi-core CPU inference
+
+On one image, CodeCXR measures heart borders and lung texture while the
+calling thread computes regional densities and asymmetry. For a batch, each
+worker takes a separate image after segmentation. The two strategies never
+nest. Both use the same vectorized heart-border calculation. With identical
+masks, all ten features and logits matched the previous implementation on
+all 4,386 RSNA test images, including the 22 abstentions.
+
+Eight physical cores, PyTorch eager. Each entry is the median of three runs.
+Both CodeCXR rows use the same multithreaded segmentation model.
+
+| Pipeline | Single image, median (ms) | Single image, p95 (ms) | Batch of 8 (images/s) |
+|---|---:|---:|---:|
+| CodeCXR, serial features | 11.91 | 13.38 | 101.9 |
+| CodeCXR, parallel features | 10.57 | 12.60 | 155.8 |
+| ResNet-18 (256px) | 12.84 | 14.20 | 95.5 |
+
+With TorchScript optimization on both networks, the gap narrowed to
+11.305 vs 12.585 ms per image and 123.57 vs 103.85 images/s (parallel
+CodeCXR vs ResNet). The p95 ordering varied across those runs. The median
+of the three p95 values was 20.22 ms for CodeCXR and 18.72 ms for ResNet.
+
+We timed the full path from in-memory 512×512 pixels through segmentation and
+scoring, with no cached features. The baseline was a trained 256px ResNet-18
+from scratch, one forward pass per image. Both used FP32, channels-last
+weights and the same physical cores on one i9-11900. Each run used 20 warm-up
+images and the same 200 test images in randomized method order. CodeCXR
+scored 198 and abstained on two. ResNet scored 200. Throughput counts all
+inputs divided by total elapsed inference time. Compare methods within each
+run since the original single-core benchmark used different runtime settings.
+[All timings, including p95 and TorchScript runs](benchmarks/cpu_parallel.csv).
+
+To enable parallel extraction, use a persistent predictor. The default
+`feature_workers=0` keeps extraction serial. The example assumes the application
+controls the CPU thread settings. The predictor leaves global settings alone.
+
+```python
+import cv2
+import torch
+from codecxr import CodeCXRPredictor
+
+torch.set_num_threads(8)
+cv2.setNumThreads(1)
+with CodeCXRPredictor(feature_workers=8) as predictor:
+    predictor.outline_net.to(memory_format=torch.channels_last)
+    logits = predictor.predict_batch(images)  # e.g. eight 512×512 uint8 images
+```
 
 ---
 
@@ -173,9 +222,16 @@ python scripts/run_shortcut_eval.py \
   --kermany-images data/kermany_images512.npy \
   --kermany-manifest data/kermany_manifest.json
 
-# 6. Benchmark single-core and multi-core CPU inference latency
-python scripts/benchmark_cpu.py --images data/rsna_images512.npy --threads 1
-python scripts/benchmark_cpu.py --images data/rsna_images512.npy --threads 8
+# 6. Compare serial and parallel feature extraction with a trained ResNet.
+# Linux example. Choose distinct physical cores using lscpu -e=CPU,CORE,SOCKET.
+# Set GNU OpenMP waiting behavior before Python starts, equally for both models.
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 GOMP_SPINCOUNT=3000 \
+  taskset -c 0-7 python scripts/benchmark_parallel.py \
+  --images data/rsna_images512.npy --cohort-csv data/rsna_cohort.csv \
+  --resnet-ckpt outputs/sweep/resnet256_full.pt --threads 8 \
+  --batch-size 8 --out-csv outputs/cpu_8.csv
+# Add --freeze for TorchScript on both networks. Adjust thread counts and
+# affinity together for 1 or 4 cores. Change the output name between runs.
 ```
 
 ---
